@@ -16,6 +16,16 @@ def test_health_endpoint_returns_service_status(tmp_path):
     assert response.json()["data"]["version"] == "0.2.0"
 
 
+def test_frontend_documents_and_scripts_require_cache_revalidation(tmp_path):
+    client = TestClient(create_app(database_path_override=tmp_path / "frontend-cache.db"))
+
+    for path in ("/", "/static/app.js"):
+        response = client.get(path)
+
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "no-cache"
+
+
 def test_offline_session_can_play_a_fixed_replay(tmp_path):
     client = TestClient(create_app(database_path_override=tmp_path / "api.db", demo_mode_override="offline"))
 

@@ -37,7 +37,7 @@ function storySession({ id = "story-1", finished = false, history = [] } = {}) {
   };
 }
 
-function makeBrowser({ hash = "#home", storage = {}, sharedValues = null, channelBus = null, modelTestError = null, modelTestNetworkError = false, deferModelTest = false, chatApiError = null, deferRetryChat = false, providerError = false, deferRegenerate = false, regenerateError = false, deleteChatError = false, deferDeleteChat = false, deferChat = false, deferChatDespiteAbort = false, deferChatCancel = false, chatCancelFailures = 0, chatCancelCommitted = false, chatHistory = [], deferStoryTurn = false, finishStoryTurn = false, deferVoice = false, deferVoiceAfter = 0, deferVoiceStatus = false, deferAudioReady = false, deferAudioStart = false, deferAudioEnd = false, deferStreamReads = false, suppressAudioPlaying = false, audioRequiresGesture = false, voiceEnabled = false, browserSpeech = false, speechThrow = false, suppressSpeechStart = false, compatibilityVoiceAvailable = true, voiceDiagnostics = [], voiceStatusError = false, voiceReadyAfter = 0, voiceError = false, streamChat = false, chatStreamChunks = ["第一句。", "第二句！"], chatReply = "我听见了。", clockStart = null } = {}) {
+function makeBrowser({ hash = "#home", storage = {}, sharedValues = null, channelBus = null, modelTestError = null, modelTestNetworkError = false, deferModelTest = false, chatApiError = null, staleChatSessionId = null, deferRetryChat = false, providerError = false, deferRegenerate = false, regenerateError = false, deleteChatError = false, deferDeleteChat = false, deferChat = false, deferChatDespiteAbort = false, deferChatCancel = false, chatCancelFailures = 0, chatCancelCommitted = false, chatHistory = [], deferStoryTurn = false, finishStoryTurn = false, deferVoice = false, deferVoiceAfter = 0, deferVoiceStatus = false, deferAudioReady = false, deferAudioStart = false, deferAudioEnd = false, deferStreamReads = false, suppressAudioPlaying = false, audioRequiresGesture = false, voiceEnabled = false, browserSpeech = false, speechThrow = false, suppressSpeechStart = false, compatibilityVoiceAvailable = true, voiceDiagnostics = [], voiceStatusError = false, voiceReadyAfter = 0, voiceError = false, streamChat = false, chatStreamChunks = ["第一句。", "第二句！"], chatReply = "我听见了。", clockStart = null } = {}) {
   const listeners = {};
   const calls = [];
   const events = [];
@@ -262,6 +262,9 @@ function makeBrowser({ hash = "#home", storage = {}, sharedValues = null, channe
     }
     if (url === "/api/chat/sessions" && options.method === "POST") {
       return { ok: true, json: async () => ({ data: { chat_session_id: "chat-1", player_name: "清岚", mode: "live", messages: [] } }) };
+    }
+    if (staleChatSessionId && url === `/api/chat/sessions/${staleChatSessionId}` && (!options.method || options.method === "DELETE")) {
+      return { ok: false, status: 404, json: async () => ({ detail: "Not Found" }) };
     }
     if (url === "/api/chat/sessions/chat-1/cancel" && options.method === "POST") {
       chatCancelRequestCount += 1;
@@ -590,6 +593,7 @@ function makeBrowser({ hash = "#home", storage = {}, sharedValues = null, channe
     get streamReaderCancelled() { return streamReaderCancelled; },
     get speechPaused() { return Boolean(speechSynthesis.paused); },
     get speechSpeaking() { return Boolean(speechSynthesis.speaking); },
+    get toastText() { return toast.textContent; },
     get voiceMode() { return vm.runInNewContext("appState.voiceMode", context); },
     get serverChatMessages() { return serverChatMessages.map((message) => ({ ...message })); },
     async runNextTimer() {
@@ -1062,6 +1066,23 @@ test("restored unfinished journey can be declined without deleting progress, or 
   assert.equal(refreshedGame.values.get("wanderer-session"), "saved-story");
 });
 
+test("declining a saved journey stays dismissed after reopening the game", async () => {
+  const firstLaunch = makeBrowser({ storage: { "wanderer-session": "saved-story" } });
+  await settle();
+  await firstLaunch.click("dismiss-resume");
+
+  const secondLaunch = makeBrowser({ storage: Object.fromEntries(firstLaunch.values) });
+  await settle();
+
+  assert.doesNotMatch(secondLaunch.root.innerHTML, /要继续上一段旅途吗/);
+  assert.equal(secondLaunch.values.get("wanderer-session"), "saved-story");
+
+  await secondLaunch.setRoute("#/stories");
+  await secondLaunch.click("select-story", { replayId: "demo_guarded_path" });
+  assert.equal(secondLaunch.values.has("wanderer-dismissed-resume-session"), false);
+  assert.match(secondLaunch.root.innerHTML, /沿着这条线索继续查/);
+});
+
 test("resuming an unfinished journey reads the visible character reply", async () => {
   const browser = makeBrowser({
     storage: { "wanderer-session": "saved-story" },
@@ -1508,6 +1529,47 @@ test("deleting before voice readiness discards cached text and never starts its 
   assert.equal(browser.events.some((event) => event.type === "audio-play"), false);
   assert.doesNotMatch(browser.root.innerHTML, /删除后绝不能闪现/);
   assert.equal(browser.values.has("wanderer-chat-session"), false);
+});
+
+test("deleting an expired chat reference removes it from local history", async () => {
+  const browser = makeBrowser({
+    hash: "#/chat",
+    storage: {
+      "wanderer-player-name": "清岚",
+      "wanderer-chat-session": "chat-1",
+      "wanderer-chat-history": JSON.stringify(["stale-chat", "chat-1"]),
+      "wanderer-chat-titles": JSON.stringify({ "stale-chat": "过期对话", "chat-1": "有效对话" }),
+    },
+    staleChatSessionId: "stale-chat",
+  });
+  await settle();
+
+  await browser.click("delete-chat", { chatSession: "stale-chat" });
+
+  assert.deepEqual(JSON.parse(browser.values.get("wanderer-chat-history")), ["chat-1"]);
+  assert.equal(JSON.parse(browser.values.get("wanderer-chat-titles"))["stale-chat"], undefined);
+  assert.doesNotMatch(browser.root.innerHTML, /过期对话/);
+  assert.doesNotMatch(browser.errorMarkup, /自由对话会话不存在或已过期/);
+});
+
+test("restoring an expired chat removes its stale entry and current-session pointer", async () => {
+  const browser = makeBrowser({
+    hash: "#/chat",
+    storage: {
+      "wanderer-player-name": "清岚",
+      "wanderer-chat-session": "stale-chat",
+      "wanderer-chat-history": JSON.stringify(["stale-chat", "chat-1"]),
+      "wanderer-chat-titles": JSON.stringify({ "stale-chat": "过期对话", "chat-1": "有效对话" }),
+    },
+    staleChatSessionId: "stale-chat",
+  });
+  await settle();
+
+  assert.deepEqual(JSON.parse(browser.values.get("wanderer-chat-history")), ["chat-1"]);
+  assert.equal(browser.values.has("wanderer-chat-session"), false);
+  assert.equal(JSON.parse(browser.values.get("wanderer-chat-titles"))["stale-chat"], undefined);
+  assert.doesNotMatch(browser.root.innerHTML, /过期对话/);
+  assert.match(browser.toastText, /已从历史列表移除/);
 });
 
 test("a failed deletion leaves the cancelled streamed turn in a usable paused state", async () => {

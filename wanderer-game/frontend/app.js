@@ -200,6 +200,7 @@ const MODEL_SETTINGS_STORAGE_KEY = "wanderer-model-settings-v1";
 const MODEL_CLEAR_SIGNAL_KEY = "wanderer-model-settings-clear-v1";
 const LEGACY_MODEL_STORAGE_KEYS = ["wanderer-model-settings", "wanderer-model-api-key", "wanderer-api-key"];
 const VOICE_SETTINGS_STORAGE_KEY = "wanderer-voice-settings-v1";
+const DISMISSED_RESUME_SESSION_KEY = "wanderer-dismissed-resume-session";
 
 function loadVoiceModeSettings() {
   try {
@@ -497,6 +498,26 @@ function rememberChatTitle(sessionId, title) {
   }
 }
 
+function forgetChatSession(sessionId) {
+  appState.chatHistory = appState.chatHistory.filter((id) => id !== sessionId);
+  delete appState.chatTitles[sessionId];
+  localStorage.setItem("wanderer-chat-history", JSON.stringify(appState.chatHistory));
+  localStorage.setItem("wanderer-chat-titles", JSON.stringify(appState.chatTitles));
+  if (sessionId === appState.chatSessionId) {
+    appState.chatSessionId = null;
+    appState.chatSession = null;
+    appState.pendingChat = null;
+    appState.pausedChat = null;
+    appState.chatDraft = "";
+    appState.chatRequestToken += 1;
+    localStorage.removeItem("wanderer-chat-session");
+  }
+}
+
+function isMissingChatSession(error) {
+  return error?.code === "CHAT_SESSION_NOT_FOUND" || error?.status === 404;
+}
+
 function createChatStreamId(sessionId, requestSequence) {
   const nonce = Math.floor(Math.random() * 10000000000).toString().padStart(10, "0");
   const sequence = `${Date.now()}${nonce}${String(requestSequence).padStart(10, "0")}`;
@@ -507,12 +528,13 @@ const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => 
 const normalizePlayerName = (value) => Array.from(String(value ?? "").trim()).slice(0, 20).join("");
 
 class ApiError extends Error {
-  constructor({ code = "REQUEST_FAILED", message = "请求失败，请稍后重试。", details = {}, requestId = "" } = {}) {
+  constructor({ code = "REQUEST_FAILED", message = "请求失败，请稍后重试。", details = {}, requestId = "", status = 0 } = {}) {
     super(message);
     this.name = "ApiError";
     this.code = code;
     this.details = details && typeof details === "object" ? details : {};
     this.requestId = requestId || "";
+    this.status = status;
   }
 }
 
@@ -556,7 +578,11 @@ async function request(path, options = {}) {
     ...options,
   });
   const body = await response.json();
-  if (!response.ok) throw apiErrorFromBody(body);
+  if (!response.ok) {
+    const error = apiErrorFromBody(body);
+    error.status = response.status;
+    throw error;
+  }
   return body.data;
 }
 
@@ -567,7 +593,9 @@ async function responseError(response) {
   } catch {
     return new ApiError({ message: "请求失败，请稍后重试。" });
   }
-  return apiErrorFromBody(body);
+  const error = apiErrorFromBody(body);
+  error.status = response.status;
+  return error;
 }
 
 function parseSseFrame(frame) {
@@ -1409,6 +1437,7 @@ function showResumeDialog() {
 function dismissResumePrompt() {
   appState.resumePromptRequired = false;
   appState.resumePromptDismissed = true;
+  if (appState.sessionId) localStorage.setItem(DISMISSED_RESUME_SESSION_KEY, appState.sessionId);
   if (window.location.hash === "#/game") window.location.hash = "#home";
   renderRoute();
 }
@@ -1637,6 +1666,7 @@ async function startSession(replayId = appState.selectedReplayId) {
     appState.session = session;
     appState.ending = session.ending || null;
     localStorage.setItem("wanderer-session", session.session_id);
+    localStorage.removeItem(DISMISSED_RESUME_SESSION_KEY);
     appState.selectedReplayId = replayId;
     appState.resumePromptDismissed = false;
     appState.resumePromptRequired = false;
@@ -1691,7 +1721,13 @@ async function restoreSession() {
     appState.pendingTurn = null;
     appState.session = await request(`/api/sessions/${appState.sessionId}`);
     appState.ending = appState.session.ending || null;
-    appState.resumePromptRequired = !appState.session.state?.is_finished;
+    const resumeDismissed = localStorage.getItem(DISMISSED_RESUME_SESSION_KEY);
+    const isUnfinished = !appState.session.state?.is_finished;
+    appState.resumePromptDismissed = isUnfinished && resumeDismissed === appState.sessionId;
+    appState.resumePromptRequired = isUnfinished && !appState.resumePromptDismissed;
+    if (!isUnfinished || (resumeDismissed && resumeDismissed !== appState.sessionId)) {
+      localStorage.removeItem(DISMISSED_RESUME_SESSION_KEY);
+    }
     if (!appState.playerName && appState.session.state?.player_name) {
       appState.playerName = appState.session.state.player_name;
       localStorage.setItem("wanderer-player-name", appState.playerName);
@@ -1699,6 +1735,7 @@ async function restoreSession() {
     renderRoute();
   } catch {
     localStorage.removeItem("wanderer-session");
+    localStorage.removeItem(DISMISSED_RESUME_SESSION_KEY);
     appState.sessionId = null;
     appState.session = null;
     renderRoute();
@@ -1716,6 +1753,7 @@ async function restartSession() {
     appState.session = session;
     appState.ending = session.ending || null;
     localStorage.setItem("wanderer-session", session.session_id);
+    localStorage.removeItem(DISMISSED_RESUME_SESSION_KEY);
     window.location.hash = "#/game";
     const voicePreparation = prepareStoryReplyVoiceIfOngoing(session.state, session.last_response);
     renderGame();
@@ -1769,6 +1807,12 @@ async function restoreChatSession(sessionId = appState.chatSessionId) {
     appState.chatDraft = "";
     renderChat();
   } catch (error) {
+    if (isMissingChatSession(error)) {
+      forgetChatSession(sessionId);
+      renderChat();
+      announce("这段历史对话已失效，已从历史列表移除。");
+      return;
+    }
     if (sessionId === appState.chatSessionId) {
       appState.chatSession = null;
       localStorage.removeItem("wanderer-chat-session");
@@ -2025,22 +2069,16 @@ async function deleteChatSession(sessionId) {
   }
   setBusy(true);
   try {
-    await request(`/api/chat/sessions/${sessionId}`, { method: "DELETE" });
-    appState.chatHistory = appState.chatHistory.filter((id) => id !== sessionId);
-    delete appState.chatTitles[sessionId];
-    localStorage.setItem("wanderer-chat-history", JSON.stringify(appState.chatHistory));
-    localStorage.setItem("wanderer-chat-titles", JSON.stringify(appState.chatTitles));
-    if (sessionId === appState.chatSessionId) {
-      appState.chatSessionId = null;
-      appState.chatSession = null;
-      appState.pendingChat = null;
-      appState.pausedChat = null;
-      appState.chatDraft = "";
-      appState.chatRequestToken += 1;
-      localStorage.removeItem("wanderer-chat-session");
+    let alreadyMissing = false;
+    try {
+      await request(`/api/chat/sessions/${sessionId}`, { method: "DELETE" });
+    } catch (error) {
+      if (!isMissingChatSession(error)) throw error;
+      alreadyMissing = true;
     }
+    forgetChatSession(sessionId);
     renderChat();
-    announce("这段对话已删除");
+    announce(alreadyMissing ? "这段历史对话已失效，已从列表移除。" : "这段对话已删除");
   } catch (error) {
     if (isCurrentSession && cancelledPending && sessionId === appState.chatSessionId) {
       appState.pendingChat = null;
@@ -2150,6 +2188,7 @@ root.addEventListener("click", (event) => {
   if (button.dataset.action === "resume-journey" && appState.session && !appState.session.state?.is_finished) {
     appState.resumePromptRequired = false;
     appState.resumePromptDismissed = true;
+    localStorage.removeItem(DISMISSED_RESUME_SESSION_KEY);
     playStoryReplyIfOngoing(appState.session.state, appState.session.last_response);
     window.location.hash = "#/game";
     renderGame();
