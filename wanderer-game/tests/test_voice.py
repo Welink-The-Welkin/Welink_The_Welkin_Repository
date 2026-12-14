@@ -10,6 +10,7 @@ import sys
 import subprocess
 import os
 import pytest
+from urllib.parse import parse_qs, urlsplit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from fastapi.testclient import TestClient
@@ -59,6 +60,19 @@ def _load_launcher(*, load_project_env=False):
     if not load_project_env:
         module._load_game_env = lambda root: None
     return module
+
+
+def test_launcher_remote_mode_skips_local_gpt_sovits(monkeypatch, tmp_path):
+    launcher = _load_launcher()
+    monkeypatch.setenv("WANDERER_TTS_ENABLED", "true")
+    monkeypatch.setenv("WANDERER_TTS_API_URL", "https://voice-service.invalid/tts")
+    monkeypatch.setenv("WANDERER_TTS_API_TOKEN", "x" * 48)
+    monkeypatch.setenv("WANDERER_TTS_REFERENCE_AUDIO", "main.wav")
+    monkeypatch.setenv("WANDERER_TTS_PROMPT_TEXT", TEST_PROMPT)
+    monkeypatch.setattr(launcher, "resolve_root", lambda: pytest.fail("remote mode must not resolve local GPT-SoVITS"))
+    monkeypatch.setattr(launcher, "tts_endpoint", lambda: pytest.fail("remote mode must not require loopback HTTP"))
+
+    assert launcher.ensure_tts_server(tmp_path / "session.json") is True
 
 
 def test_tts_config_uses_existing_character_checkpoint_and_cpu_compatible_v2pro(tmp_path):
@@ -205,7 +219,35 @@ def test_windows_defaults_reuse_ready_requested_local_api_without_spawning(tmp_p
         thread.join(timeout=2)
 
 
-@pytest.mark.parametrize("url", ["http://127.0.0.1:bad/tts", "http://localhost:0/tts", "https://remote.example/tts", "http://user:secret@127.0.0.1/tts"])
+def test_ready_local_api_loads_configured_gpt_and_sovits_weights(tmp_path, monkeypatch):
+    launcher = _load_launcher()
+    root = tmp_path / "语音 模型"
+    _placeholder_install(root)
+    gpt = root / "requested-gpt.ckpt"
+    sovits = root / "requested-sovits.pth"
+    reference = root / "requested-reference.wav"
+    gpt.touch(); sovits.touch(); reference.touch()
+    monkeypatch.setenv("GPT_SOVITS_ROOT", str(root))
+    monkeypatch.setenv("WANDERER_TTS_GPT_WEIGHTS", str(gpt))
+    monkeypatch.setenv("WANDERER_TTS_SOVITS_WEIGHTS", str(sovits))
+    monkeypatch.setenv("WANDERER_TTS_REFERENCE_AUDIO", str(reference))
+
+    server, thread = _tts_server()
+    monkeypatch.setenv("WANDERER_TTS_API_URL", f"http://127.0.0.1:{server.server_port}/tts")
+    state_file = tmp_path / "session.json"
+    try:
+        assert launcher.ensure_tts_server(state_file) is True
+        assert _TTSHandler.model_requests == [
+            ("/set_gpt_weights", str(gpt.resolve())),
+            ("/set_sovits_weights", str(sovits.resolve())),
+        ]
+        assert json.loads(state_file.read_text()) == {"owns_server": False, "pid": None, "port": server.server_port}
+    finally:
+        server.shutdown()
+        thread.join(timeout=2)
+
+
+@pytest.mark.parametrize("url", ["http://127.0.0.1:bad/tts", "http://localhost:0/tts", "http://user:secret@127.0.0.1/tts"])
 def test_launcher_invalid_local_endpoint_names_variable_without_value(monkeypatch, capsys, url):
     launcher = _load_launcher()
     monkeypatch.setenv("WANDERER_TTS_ENABLED", "true")
@@ -540,12 +582,24 @@ WAV_BYTES = _wav_bytes(1000, -1000, 500, -500)
 
 class _TTSHandler(BaseHTTPRequestHandler):
     requests = []
+    model_requests = []
     audio_bytes = WAV_BYTES
     api_paths = {"/tts": {"post": {"operationId": "tts"}}}
 
     def do_GET(self):  # noqa: N802 - stdlib handler API
-        if self.path == "/openapi.json":
+        parsed = urlsplit(self.path)
+        if parsed.path == "/openapi.json":
             payload = json.dumps({"paths": self.__class__.api_paths}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+        if parsed.path in {"/set_gpt_weights", "/set_sovits_weights"}:
+            weights_path = parse_qs(parsed.query).get("weights_path", [""])[0]
+            self.__class__.model_requests.append((parsed.path, weights_path))
+            payload = json.dumps({"message": "success"}).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
@@ -570,6 +624,7 @@ class _TTSHandler(BaseHTTPRequestHandler):
 
 def _tts_server():
     _TTSHandler.requests = []
+    _TTSHandler.model_requests = []
     _TTSHandler.api_paths = {"/tts": {"post": {"operationId": "tts"}}}
     server = ThreadingHTTPServer(("127.0.0.1", 0), _TTSHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)

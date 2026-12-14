@@ -14,7 +14,7 @@ import wave
 from io import BytesIO
 from collections.abc import Iterator
 from threading import Lock
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from uuid import uuid4
 
 import httpx
@@ -28,6 +28,7 @@ class VoiceUnavailableError(RuntimeError):
 
 _CACHE_LOCKS: dict[Path, tuple[Lock, int]] = {}
 _CACHE_LOCKS_GUARD = Lock()
+_LOCAL_INFERENCE_LOCK = Lock()
 
 
 @contextmanager
@@ -69,17 +70,22 @@ def _validate_api_url(value: str) -> str:
 def _api_ready(api_url: str) -> bool:
     parsed = urlsplit(api_url)
     try:
+        settings = VoiceSettings.from_env()
+        text_only = settings.remote_text_only
+        path = "/readyz" if text_only else "/openapi.json"
         _guard_remote_endpoint(api_url)
         response = httpx.get(
-            f"{parsed.scheme}://{parsed.netloc}/openapi.json",
+            f"{parsed.scheme}://{parsed.netloc}{path}",
             headers=_upstream_headers(),
-            timeout=1,
+            timeout=5 if text_only else 1,
             follow_redirects=False,
             trust_env=False,
         )
         if response.status_code != 200:
             return False
         schema = response.json()
+        if text_only:
+            return isinstance(schema, dict) and schema.get("status") == "ready"
         paths = schema.get("paths") if isinstance(schema, dict) else None
         endpoint = paths.get("/tts") if isinstance(paths, dict) else None
         return isinstance(endpoint, dict) and isinstance(endpoint.get("post"), dict)
@@ -90,14 +96,16 @@ def _api_ready(api_url: str) -> bool:
 def _upstream_headers() -> dict[str, str]:
     """Return server-only credentials for the independent remote TTS host."""
     try:
-        mode = VoiceSettings.from_env().mode
+        settings = VoiceSettings.from_env()
     except ValueError as exc:
         raise VoiceUnavailableError("voice endpoint configuration is invalid") from exc
-    if mode != "remote":
+    if settings.mode != "remote":
         return {}
     token = os.getenv("WANDERER_TTS_API_TOKEN", "").strip()
     if not token:
         raise VoiceUnavailableError("remote TTS service credentials are not configured")
+    if settings.remote_text_only:
+        return {"X-Voice-Service-Key": token}
     return {"Authorization": f"Bearer {token}"}
 
 
@@ -130,6 +138,22 @@ def voice_status() -> dict[str, object]:
         diagnostic = VoiceDiagnostic("TTS_API_INVALID", "语音服务地址无效。", ("WANDERER_TTS_API_URL",), "api_url", "本机使用 loopback HTTP 地址；远程部署使用不含凭据的 HTTPS /tts 地址。")
         return {"enabled": False, "configured": False, "mode": "unconfigured", "diagnostics": [diagnostic.to_dict()], "compatibility_voice_available": True}
     diagnostics = settings.diagnostics()
+    if settings.enabled and not diagnostics and not settings.remote_text_only:
+        try:
+            _text_split_method()
+        except VoiceUnavailableError:
+            diagnostics.append(VoiceDiagnostic(
+                "TTS_TEXT_SPLIT_METHOD_INVALID", "语音分句方式无效。", ("WANDERER_TTS_TEXT_SPLIT_METHOD",),
+                "text_split_method", "填写 cut0 至 cut5，或留空使用 cut5。",
+            ))
+        for name in ("WANDERER_TTS_AUX_REFERENCES", "WANDERER_TTS_SHORT_QUESTION_AUX_REFERENCES"):
+            try:
+                _aux_reference_paths(settings, name)
+            except VoiceUnavailableError:
+                diagnostics.append(VoiceDiagnostic(
+                    "TTS_AUX_REFERENCES_INVALID", "语音辅助参考配置无效。", (name,),
+                    "auxiliary_reference_audio", "填写 JSON 路径数组，并检查语音服务可读取这些文件。",
+                ))
     configured = settings.enabled and not diagnostics
     ready = configured and _api_ready(settings.api_url)
     if configured and not ready:
@@ -160,10 +184,6 @@ def _reference_audio() -> str:
     return str(path) if path is not None else ""
 
 
-def _prompt_text() -> str:
-    return VoiceSettings.from_env().prompt_text
-
-
 def _timeout() -> float:
     try:
         return max(1.0, float(os.getenv("WANDERER_TTS_TIMEOUT", "120")))
@@ -187,50 +207,130 @@ def _int_setting(name: str, default: int, minimum: int, maximum: int) -> int:
     return min(maximum, max(minimum, value))
 
 
-def _tts_parameters() -> dict[str, object]:
+def _aux_reference_paths(settings: VoiceSettings, name: str) -> list[str] | None:
+    value = os.getenv(name, "").strip()
+    if not value:
+        return None
+    try:
+        paths = json.loads(value)
+    except ValueError:
+        raise VoiceUnavailableError("invalid auxiliary voice references") from None
+    if not isinstance(paths, list) or any(not isinstance(item, str) or not item.strip() for item in paths):
+        raise VoiceUnavailableError("invalid auxiliary voice references")
+    if settings.mode == "remote":
+        return paths
+    resolved = []
+    for item in paths:
+        path = Path(item).expanduser()
+        if settings.root is not None and not path.is_absolute():
+            path = settings.root / path
+        try:
+            available = path.is_file()
+        except (OSError, ValueError):
+            available = False
+        if not available:
+            raise VoiceUnavailableError("an auxiliary voice reference is missing or inaccessible")
+        resolved.append(str(path))
+    return resolved
+
+
+def _is_short_question(text: str) -> bool:
+    maximum = _int_setting("WANDERER_TTS_SHORT_QUESTION_MAX_CHARS", 0, 0, 100)
+    sentence = text.rstrip()
+    return (
+        maximum > 0
+        and sentence.endswith(("?", "？"))
+        and not any(mark in sentence[:-1] for mark in "。！？.!?\n\r")
+        and 0 < sum(char.isalnum() for char in sentence) <= maximum
+    )
+
+
+def _tts_parameters(*, short_question: bool = False) -> dict[str, object]:
+    prefix = "WANDERER_TTS_SHORT_QUESTION_"
+    top_k = _int_setting("WANDERER_TTS_TOP_K", 5, 1, 100)
+    temperature = _float_setting("WANDERER_TTS_TEMPERATURE", 0.7, 0.0, 1.0)
+    speed = _float_setting("WANDERER_TTS_SPEED_FACTOR", 0.9, 0.6, 1.65)
+    seed = _int_setting("WANDERER_TTS_SEED", 1234, -1, 2**32 - 1)
+    if short_question:
+        top_k = _int_setting(prefix + "TOP_K", top_k, 1, 100)
+        temperature = _float_setting(prefix + "TEMPERATURE", temperature, 0.0, 1.0)
+        speed = _float_setting(prefix + "SPEED_FACTOR", speed, 0.6, 1.65)
+        seed = _int_setting(prefix + "SEED", seed, -1, 2**32 - 1)
     return {
-        "top_k": _int_setting("WANDERER_TTS_TOP_K", 5, 1, 100),
+        "top_k": top_k,
         "top_p": _float_setting("WANDERER_TTS_TOP_P", 0.8, 0.0, 1.0),
-        "temperature": _float_setting("WANDERER_TTS_TEMPERATURE", 0.7, 0.0, 1.0),
-        "speed_factor": _float_setting("WANDERER_TTS_SPEED_FACTOR", 0.9, 0.6, 1.65),
-        "seed": _int_setting("WANDERER_TTS_SEED", 1234, -1, 2**32 - 1),
+        "temperature": temperature,
+        "speed_factor": speed,
+        "seed": seed,
         "parallel_infer": _as_bool(os.getenv("WANDERER_TTS_PARALLEL_INFER", "false")),
     }
 
 
-def _cache_path(text: str) -> Path:
+def _cache_path(text: str, *, payload: dict[str, object] | None = None) -> Path:
     cache_dir = Path(os.getenv("WANDERER_TTS_CACHE_DIR", "").strip() or "data/voice-cache")
     settings = VoiceSettings.from_env()
+    request = _tts_payload(text) if payload is None else payload
+    recipe = {key: value for key, value in request.items() if key != "streaming_mode"}
     fingerprint = hashlib.sha256(
         "\0".join((
-            "v3",
+            "v4",
             settings.mode,
             settings.api_url,
-            text,
-            _reference_audio(),
-            settings.prompt_text,
             str(settings.gpt_weights) if settings.gpt_weights else "",
             str(settings.sovits_weights) if settings.sovits_weights else "",
-            json.dumps(_tts_parameters(), ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+            json.dumps(recipe, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
         )).encode("utf-8")
     ).hexdigest()
     return cache_dir / f"{fingerprint}.wav"
 
 
+def _text_split_method() -> str:
+    method = os.getenv("WANDERER_TTS_TEXT_SPLIT_METHOD", "").strip() or "cut5"
+    if method not in {"cut0", "cut1", "cut2", "cut3", "cut4", "cut5"}:
+        raise VoiceUnavailableError("invalid voice text split method")
+    return method
+
+
 def _tts_payload(text: str, *, streaming_mode: int | bool = False) -> dict[str, object]:
-    return {
+    settings = VoiceSettings.from_env()
+    if settings.remote_text_only:
+        return {"text": text}
+    short_question = _is_short_question(text)
+    aux_paths = None
+    if short_question:
+        aux_paths = _aux_reference_paths(settings, "WANDERER_TTS_SHORT_QUESTION_AUX_REFERENCES")
+    if aux_paths is None:
+        aux_paths = _aux_reference_paths(settings, "WANDERER_TTS_AUX_REFERENCES")
+    payload = {
         "text": text,
         "text_lang": "zh",
         "ref_audio_path": _reference_audio(),
         "prompt_lang": "zh",
-        "prompt_text": _prompt_text(),
-        "text_split_method": "cut5",
+        "prompt_text": settings.prompt_text,
+        "text_split_method": _text_split_method(),
         "batch_size": 1,
         "media_type": "wav",
         "streaming_mode": streaming_mode,
         "repetition_penalty": 1.35,
-        **_tts_parameters(),
+        **_tts_parameters(short_question=short_question),
     }
+    if aux_paths is not None:
+        payload["aux_ref_audio_paths"] = aux_paths
+    if _as_bool(os.getenv("WANDERER_TTS_WHOLE_UTTERANCE")):
+        # Match the full-text preprocessing and batch settings of offline inference.
+        payload["streaming_mode"] = False
+        payload["split_bucket"] = False
+    return payload
+
+
+def _inference_guard(settings: VoiceSettings):
+    # The local pipeline shares its reference cache and RNG across streams.
+    # Keep requests from switching auxiliary references during another synthesis.
+    if settings.mode == "local" and any(os.getenv(name, "").strip() for name in (
+        "WANDERER_TTS_AUX_REFERENCES", "WANDERER_TTS_SHORT_QUESTION_AUX_REFERENCES",
+    )):
+        return _LOCAL_INFERENCE_LOCK
+    return nullcontext()
 
 
 def _wav_chunks(chunks: Iterator[bytes]) -> Iterator[bytes]:
@@ -294,27 +394,29 @@ def synthesize_voice(text: str) -> bytes:
     if not voice_enabled():
         raise VoiceUnavailableError("voice is disabled")
     settings = VoiceSettings.from_env()
-    reference_audio = _reference_audio()
     if settings.mode == "remote":
         _guard_remote_endpoint(settings.api_url)
-    if settings.mode == "local" and (not reference_audio or not Path(reference_audio).is_file()):
-        raise VoiceUnavailableError("voice reference audio is not configured")
+    else:
+        reference_audio = _reference_audio()
+        if not reference_audio or not Path(reference_audio).is_file():
+            raise VoiceUnavailableError("voice reference audio is not configured")
 
-    cache_path = _cache_path(text)
+    payload = _tts_payload(text)
+    cache_path = _cache_path(text, payload=payload)
     with _cache_lock(cache_path):
         if cache_path.is_file():
             return cache_path.read_bytes()
 
-        payload = _tts_payload(text)
         try:
-            response = httpx.post(
-                _api_url(),
-                json=payload,
-                headers=_upstream_headers(),
-                timeout=_timeout(),
-                follow_redirects=False,
-                trust_env=False,
-            )
+            with _inference_guard(settings):
+                response = httpx.post(
+                    _api_url(),
+                    json=payload,
+                    headers=_upstream_headers(),
+                    timeout=_timeout(),
+                    follow_redirects=False,
+                    trust_env=False,
+                )
             response.raise_for_status()
         except (httpx.HTTPError, VoiceUnavailableError):
             raise VoiceUnavailableError("the TTS service did not respond") from None
@@ -333,23 +435,24 @@ def synthesize_voice(text: str) -> bytes:
 
 
 def stream_voice(text: str) -> Iterator[bytes]:
-    """Stream the first quality-preserving GPT-SoVITS fragment immediately.
+    """Forward WAV bytes as the configured GPT-SoVITS inference mode returns them.
 
-    GPT-SoVITS mode 1 keeps the normal non-streaming synthesis quality for each
-    text fragment while yielding completed fragments as they become available.
-    The temporary file is promoted to the normal cache only after the complete
-    WAV stream has been validated.
+    Mode 1 yields completed fragments. Whole-utterance inference returns its WAV
+    after processing all the text in this request. The temporary file is promoted
+    to the cache only after the WAV has been validated.
     """
     if not voice_enabled():
         raise VoiceUnavailableError("voice is disabled")
     settings = VoiceSettings.from_env()
-    reference_audio = _reference_audio()
     if settings.mode == "remote":
         _guard_remote_endpoint(settings.api_url)
-    if settings.mode == "local" and (not reference_audio or not Path(reference_audio).is_file()):
-        raise VoiceUnavailableError("voice reference audio is not configured")
+    else:
+        reference_audio = _reference_audio()
+        if not reference_audio or not Path(reference_audio).is_file():
+            raise VoiceUnavailableError("voice reference audio is not configured")
 
-    cache_path = _cache_path(text)
+    payload = _tts_payload(text, streaming_mode=1)
+    cache_path = _cache_path(text, payload=payload)
     if cache_path.is_file():
         return _wav_chunks(iter((cache_path.read_bytes(),)))
 
@@ -364,10 +467,10 @@ def stream_voice(text: str) -> Iterator[bytes]:
                 if cache_path.is_file():
                     yield from _wav_chunks(iter((cache_path.read_bytes(),)))
                     return
-                with httpx.stream(
+                with _inference_guard(settings), httpx.stream(
                     "POST",
                     _api_url(),
-                    json=_tts_payload(text, streaming_mode=1),
+                    json=payload,
                     headers=_upstream_headers(),
                     timeout=_timeout(),
                     follow_redirects=False,

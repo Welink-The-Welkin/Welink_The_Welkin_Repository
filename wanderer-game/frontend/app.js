@@ -351,7 +351,7 @@ function renderModelSettings() {
         <label for="model-name">模型 ID</label>
         <input id="model-name" name="model" autocomplete="off" value="${escapeHtml(settings.model)}" placeholder="model-name">
         <label for="model-key">API Key</label>
-        <input id="model-key" name="api_key" type="password" autocomplete="new-password" placeholder="输入 API Key">
+        <input id="model-key" name="api_key" type="password" autocomplete="off" placeholder="输入 API Key">
         <label class="model-remember"><input name="remember" type="checkbox" ${appState.modelSettingsRemembered ? "checked" : ""}> 在此设备记住设置（包含 Key）</label>
         <div class="model-settings-actions"><button class="primary-btn" type="submit">保存设置</button><button class="primary-btn" type="button" data-action="test-model">测试连接</button><button class="secondary-btn" type="button" data-action="clear-model-settings">清除全部模型设置</button></div>
       </form>
@@ -871,6 +871,11 @@ function waitForVoicePlayable(audio, signal, timeoutMs = 0) {
   });
 }
 
+function voiceStreamUrl(text) {
+  // The previous URL may still have year-long cached audio in this browser.
+  return `/api/voice/stream?text=${encodeURIComponent(text)}&v=2`;
+}
+
 async function playVoice(text, { automatic = false, waitUntilPlayable = false, beforePlay = null, shouldRender = true, signal = null } = {}) {
   if (!text || (typeof Audio !== "function" && !browserSpeechAvailable())) return false;
   if (appState.voiceMode === "compatibility") return playBrowserVoice(text, { beforePlay, shouldRender, signal });
@@ -901,7 +906,7 @@ async function playVoice(text, { automatic = false, waitUntilPlayable = false, b
       if (sequence !== appState.voiceSequence) return false;
       audio = voicePlayer() || new Audio();
       audio.pause();
-      audio.src = `/api/voice/stream?text=${encodeURIComponent(text)}`;
+      audio.src = voiceStreamUrl(text);
       audio.muted = false;
       audio.volume = 1;
       audio.loop = false;
@@ -970,7 +975,7 @@ async function prepareStreamingVoice(text, signal, sequence, availability) {
   }
   audio.pause();
   audio.preload = "auto";
-  audio.src = `/api/voice/stream?text=${encodeURIComponent(text)}`;
+  audio.src = voiceStreamUrl(text);
   audio.muted = false;
   audio.volume = 1;
   audio.loop = false;

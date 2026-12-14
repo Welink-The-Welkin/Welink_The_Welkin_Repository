@@ -2125,7 +2125,9 @@ test("story replies auto-play without voice controls, while chat uses a pause bu
 
   const voiceRequest = chat.calls.find((call) => call.url === "/api/voice/stream");
   assert.match(voiceRequest.requestUrl, /\/api\/voice\/stream\?text=/);
-  assert.equal(decodeURIComponent(voiceRequest.requestUrl.split("?text=")[1]), "我听见了。");
+  const voiceQuery = new URLSearchParams(voiceRequest.requestUrl.split("?")[1]);
+  assert.equal(voiceQuery.get("text"), "我听见了。");
+  assert.equal(voiceQuery.get("v"), "2");
   assert.deepEqual(chat.audioPlayback, ["blob:voice-response"]);
   assert.doesNotMatch(chat.root.innerHTML, /data-action="toggle-voice"|data-action="play-chat-voice"|语音已开|语音已关/);
   assert.match(chat.root.innerHTML, /data-action="pause-voice"/);
@@ -2490,7 +2492,7 @@ test("model settings route loads provider presets without cache and never fills 
   assert.match(browser.root.innerHTML, /api\.deepseek\.com\/v1/);
   assert.match(browser.root.innerHTML, /deepseek-v4\.1-flash/);
   assert.match(browser.root.innerHTML, /type="password"/);
-  assert.match(browser.root.innerHTML, /autocomplete="new-password"/);
+  assert.match(browser.root.innerHTML, /name="api_key" type="password" autocomplete="off"/);
   assert.match(browser.root.innerHTML, /autocomplete="off"/);
   assert.equal(browser.modelControls.api_key.value, "");
 });

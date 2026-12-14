@@ -182,19 +182,55 @@ def _load_game_env(root: Path) -> None:
         os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
 
 
+def _configure_ready_api_weights(host: str, port: int, settings: VoiceSettings) -> None:
+    """Apply the configured checkpoints before reusing an existing local API."""
+    _require_settings(settings, {"weights"})
+    authority = f"[{host}]" if ":" in host else host
+    base_url = f"http://{authority}:{port}"
+    selected = (
+        ("/set_gpt_weights", settings.gpt_weights, "WANDERER_TTS_GPT_WEIGHTS"),
+        ("/set_sovits_weights", settings.sovits_weights, "WANDERER_TTS_SOVITS_WEIGHTS"),
+    )
+    for endpoint, weight_path, variable in selected:
+        if weight_path is None:
+            continue
+        try:
+            response = httpx.get(
+                f"{base_url}{endpoint}",
+                params={"weights_path": str(weight_path.resolve())},
+                timeout=240.0,
+                follow_redirects=False,
+                trust_env=False,
+            )
+            result = response.json() if response.status_code == 200 else None
+        except (OSError, httpx.HTTPError, ValueError):
+            result = None
+        if not isinstance(result, dict) or result.get("message") != "success":
+            raise VoiceSetupError(VoiceDiagnostic(
+                "TTS_WEIGHTS_LOAD_FAILED", "本机语音服务未能加载配置的模型权重。", (variable,),
+                "weights_load", "检查 GPT-SoVITS API 版本与权重文件可读性，然后重新启动语音服务。",
+            ))
+
+
 def ensure_tts_server(session_file: Path | None = None) -> bool:
-    """Reuse the local GPT-SoVITS API or start the selected voice checkpoint."""
+    """Start local GPT-SoVITS only for local mode; remote mode needs no workstation model."""
     game_root = Path(__file__).resolve().parents[1]
     _load_game_env(game_root)
-    if not _settings().enabled:
+    settings = _settings()
+    if not settings.enabled:
         return False
+    if settings.mode == "remote":
+        _require_settings(settings, {"enabled", "remote_credentials", "remote_reference_audio", "remote_prompt_text"})
+        return True
 
     host, port = tts_endpoint()
     root = resolve_root()
     requested_device = os.getenv("WANDERER_TTS_DEVICE", "").strip().lower() or "auto"
     session_file = session_file or voice_session_path()
-    _require_settings(_settings(), {"reference_audio", "prompt_text"})
+    current_settings = _settings()
+    _require_settings(current_settings, {"reference_audio", "prompt_text", "weights"})
     if _is_ready(host, port):
+        _configure_ready_api_weights(host, port, current_settings)
         _write_session_state(session_file, owns_server=False, pid=None, port=port)
         return True
     settings = voice_config(root)
@@ -316,7 +352,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     try:
         if ensure_tts_server(args.state_file):
-            print("GPT-SoVITS 语音服务已就绪。")
+            mode = _settings().mode
+            if mode == "remote":
+                print("已配置远程语音服务；本机无需启动 GPT-SoVITS。")
+            else:
+                print("GPT-SoVITS 语音服务已就绪。")
             return 0
         diagnostics = _settings().diagnostics()
         diagnostic = diagnostics[0] if diagnostics else _api_unreachable().diagnostic

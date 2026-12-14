@@ -120,6 +120,10 @@ class VoiceSettings:
             prompt_text=os.getenv("WANDERER_TTS_PROMPT_TEXT", "").strip(),
         )
 
+    @property
+    def remote_text_only(self) -> bool:
+        return self.mode == "remote" and os.getenv("WANDERER_TTS_REMOTE_TEXT_ONLY", "").strip().lower() in {"1", "true", "yes", "on"}
+
     def diagnostics(self) -> list[VoiceDiagnostic]:
         if not self.enabled:
             return [VoiceDiagnostic("TTS_NOT_ENABLED", "语音未启用。", ("WANDERER_TTS_ENABLED",), "enabled", "设置 WANDERER_TTS_ENABLED=true 后检查语音配置。")]
@@ -131,6 +135,8 @@ class VoiceSettings:
                     ("WANDERER_TTS_API_TOKEN",), "remote_credentials",
                     "在网站部署平台的私有环境变量中设置 WANDERER_TTS_API_TOKEN；不要放入前端或代码仓库。",
                 ))
+            if self.remote_text_only:
+                return diagnostics
             if not os.getenv("WANDERER_TTS_REFERENCE_AUDIO", "").strip():
                 diagnostics.append(VoiceDiagnostic(
                     "TTS_REFERENCE_AUDIO_MISSING", "远程语音参考音频未配置。",

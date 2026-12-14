@@ -2,9 +2,10 @@ services:
   - type: web
     name: wanderer-game
     runtime: python
+    rootDir: wanderer-game
     plan: free
     buildCommand: pip install -r requirements.txt
-    startCommand: uvicorn backend.app.main:app --host 0.0.0.0 --port $PORT
+    startCommand: uvicorn backend.app.main:app --no-access-log --host 0.0.0.0 --port $PORT
     healthCheckPath: /api/health
     envVars:
       - key: WANDERER_DEMO_MODE
@@ -18,6 +19,8 @@ services:
         value: ""
       - key: WANDERER_TTS_API_TOKEN
         sync: false
+      - key: WANDERER_TTS_REMOTE_TEXT_ONLY
+        value: "true"
       - key: WANDERER_TTS_REFERENCE_AUDIO
         value: ""
       - key: WANDERER_TTS_PROMPT_TEXT

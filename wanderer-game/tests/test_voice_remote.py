@@ -498,3 +498,26 @@ def test_cancellation_during_worker_read_waits_then_closes_without_masking_cance
 
     asyncio.run(exercise())
     assert network_stream.closed == 1
+
+@pytest.mark.parametrize("route", ["synthesize", "stream"])
+def test_standalone_remote_voice_sends_only_text_with_service_key(client, upstream, monkeypatch, route):
+    requests, responses = upstream
+    monkeypatch.setenv("WANDERER_TTS_REMOTE_TEXT_ONLY", "true")
+    monkeypatch.delenv("WANDERER_TTS_REFERENCE_AUDIO")
+    monkeypatch.delenv("WANDERER_TTS_PROMPT_TEXT")
+    responses.append(httpx.Response(503, json={"code": "TTS_STARTING"}))
+    status = client.get("/api/voice/status").json()["data"]
+    assert status["configured"] and not status["enabled"]
+    responses.append(httpx.Response(200, json={"status": "ready"}))
+    assert client.get("/api/voice/status").json()["data"]["enabled"]
+    response = (
+        client.post("/api/voice/synthesize", json={"text": "远程语音。"})
+        if route == "synthesize" else client.get("/api/voice/stream", params={"text": "远程语音。"})
+    )
+    assert response.status_code == 200
+    assert response.content == WAV
+    assert [request.url.path for request in requests] == ["/readyz", "/readyz", "/tts"]
+    for request in requests:
+        assert request.headers["x-voice-service-key"] == "server-only-test-token"
+        assert "authorization" not in request.headers
+    assert json.loads(requests[-1].content) == {"text": "远程语音。"}

@@ -69,6 +69,8 @@ WANDERER_DATABASE_PATH=data/sessions.db
 
 示例地址仅使用 `https://voice-service.invalid/tts`。不要把真实地址、内网拓扑、用户名、密码、查询参数或令牌写进公开文档。
 
+独立语音创空间可提供另一种接口：`GET /readyz` 在模型加载完成后返回 `{"status":"ready"}`，`POST /tts` 只接收 `{"text":"…"}`。这两个请求使用 `X-Voice-Service-Key` 携带应用密钥。设置 `WANDERER_TTS_REMOTE_TEXT_ONLY=true` 启用此协议，网站服务不需要设置参考音频和转写，也不需要魔搭账号令牌。
+
 ### 2. 网站服务端配置
 
 在网站部署平台的私有环境变量中配置：

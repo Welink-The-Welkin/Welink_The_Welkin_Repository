@@ -327,7 +327,7 @@ def test_frontend_exposes_mobile_model_settings_and_safe_error_actions():
     assert "clearModelSettings" in script
     assert "BroadcastChannel" in script
     assert 'cache: "no-store"' in script
-    assert 'autocomplete="new-password"' in script
+    assert 'name="api_key" type="password" autocomplete="off"' in script
     assert 'type="password"' in script
     assert ".model-settings" in styles
     assert "showActionableError" in script
@@ -340,3 +340,12 @@ def test_frontend_chat_sends_sanitized_model_object_and_uses_one_sse_reader():
     assert "model: modelRequestPayload()" in script
     assert script.count("async function* readSseEvents") == 1
     assert "provider_body" not in script
+
+
+def test_remote_font_stylesheet_does_not_block_the_local_first_paint():
+    html = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
+    styles = (ROOT / "frontend" / "styles.css").read_text(encoding="utf-8")
+
+    assert "@import" not in styles
+    assert 'media="print"' in html
+    assert 'onload="this.media=\'all\'"' in html

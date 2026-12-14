@@ -59,7 +59,7 @@ class VoiceStreamingResponse(StreamingResponse):
 
     def __init__(self, audio, first):
         self.audio = _OwnedAudio(audio)
-        super().__init__(chain((first,), self.audio), media_type="audio/wav", headers={"Cache-Control": "private, max-age=31536000"})
+        super().__init__(chain((first,), self.audio), media_type="audio/wav", headers={"Cache-Control": "private, no-store"})
 
     async def __call__(self, scope, receive, send):
         try:
@@ -97,15 +97,20 @@ async def synthesize(request: Request):
         raise AppError("INVALID_REQUEST", "请输入有效的语音文本", 400) from exc
 
     try:
-        audio = synthesize_voice(payload.text)
+        audio = await anyio.to_thread.run_sync(synthesize_voice, payload.text)
     except VoiceUnavailableError as exc:
         raise AppError("VOICE_UNAVAILABLE", "语音服务暂不可用，文字对话仍可继续", 503) from exc
-    return Response(content=audio, media_type="audio/wav", headers={"Cache-Control": "private, max-age=31536000"})
+    return Response(content=audio, media_type="audio/wav", headers={"Cache-Control": "private, no-store"})
 
 
 @router.get("/voice/stream")
 def stream(request: Request, text: str = Query(min_length=1, max_length=1000)):
-    if set(request.query_params) != {"text"} or len(request.query_params.getlist("text")) != 1:
+    params = request.query_params
+    if (
+        set(params) - {"text", "v"}
+        or len(params.getlist("text")) != 1
+        or ("v" in params and params.getlist("v") != ["2"])
+    ):
         raise AppError("INVALID_REQUEST", "请输入有效的语音文本", 400)
     text = text.strip()
     if not text:
