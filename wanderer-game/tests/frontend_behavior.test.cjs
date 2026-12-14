@@ -37,7 +37,7 @@ function storySession({ id = "story-1", finished = false, history = [] } = {}) {
   };
 }
 
-function makeBrowser({ hash = "#home", storage = {}, sharedValues = null, channelBus = null, modelTestError = null, modelTestNetworkError = false, deferModelTest = false, chatApiError = null, staleChatSessionId = null, deferRetryChat = false, providerError = false, deferRegenerate = false, regenerateError = false, deleteChatError = false, deferDeleteChat = false, deferChat = false, deferChatDespiteAbort = false, deferChatCancel = false, chatCancelFailures = 0, chatCancelCommitted = false, chatHistory = [], deferStoryTurn = false, finishStoryTurn = false, deferVoice = false, deferVoiceAfter = 0, deferVoiceStatus = false, deferAudioReady = false, deferAudioStart = false, deferAudioEnd = false, deferStreamReads = false, suppressAudioPlaying = false, audioRequiresGesture = false, voiceEnabled = false, browserSpeech = false, speechThrow = false, suppressSpeechStart = false, compatibilityVoiceAvailable = true, voiceDiagnostics = [], voiceStatusError = false, voiceReadyAfter = 0, voiceError = false, streamChat = false, chatStreamChunks = ["第一句。", "第二句！"], chatReply = "我听见了。", clockStart = null } = {}) {
+function makeBrowser({ hash = "#home", storage = {}, sharedValues = null, channelBus = null, modelTestError = null, modelTestNetworkError = false, deferModelTest = false, chatApiError = null, staleChatSessionId = null, deferRetryChat = false, providerError = false, deferRegenerate = false, regenerateError = false, deleteChatError = false, deferDeleteChat = false, deferChat = false, deferChatDespiteAbort = false, deferChatCancel = false, chatCancelFailures = 0, chatCancelCommitted = false, chatHistory = [], deferStoryTurn = false, finishStoryTurn = false, deferVoice = false, deferVoiceAfter = 0, deferVoiceStatus = false, deferAudioReady = false, deferAudioStart = false, deferAudioEnd = false, deferStreamReads = false, suppressAudioPlaying = false, audioRequiresGesture = false, voiceEnabled = false, remoteVoiceTimeout = null, browserSpeech = false, speechThrow = false, suppressSpeechStart = false, compatibilityVoiceAvailable = true, voiceDiagnostics = [], voiceStatusError = false, voiceReadyAfter = 0, voiceError = false, streamChat = false, chatStreamChunks = ["第一句。", "第二句！"], chatReply = "我听见了。", clockStart = null } = {}) {
   const listeners = {};
   const calls = [];
   const events = [];
@@ -188,6 +188,10 @@ function makeBrowser({ hash = "#home", storage = {}, sharedValues = null, channe
       const enabled = voiceReadyAfter ? voiceStatusChecks >= voiceReadyAfter : voiceEnabled;
       const configured = voiceReadyAfter ? true : voiceEnabled;
       const status = { enabled, configured, mode: configured ? "local" : "unconfigured", diagnostics: voiceDiagnostics, compatibility_voice_available: compatibilityVoiceAvailable };
+      if (configured && remoteVoiceTimeout !== null) {
+        status.mode = "remote";
+        status.synthesis_timeout_seconds = remoteVoiceTimeout;
+      }
       if (deferVoiceStatus && voiceStatusChecks === 1) {
         return await new Promise((resolve) => {
           resolveVoiceStatus = () => resolve({ ok: true, json: async () => ({ data: status }) });
@@ -2174,6 +2178,25 @@ test("free chat keeps the reply visible while voice playback is pending", async 
   const audioPlayIndex = browser.events.findIndex((event) => event.type === "audio-play");
   assert.ok(audioPlayIndex >= 0);
   assert.match(browser.root.innerHTML, /我听见了/);
+});
+
+test("free chat allows a short remote voice reply to take longer than 15 seconds", async () => {
+  const browser = makeBrowser({
+    hash: "#/chat",
+    storage: { "wanderer-player-name": "Player" },
+    deferVoice: true,
+    voiceEnabled: true,
+    remoteVoiceTimeout: 120,
+  });
+  await browser.click("start-chat");
+  browser.submitChatPending("Hello");
+  await settle();
+
+  assert.ok(browser.timerDelays.includes(125000));
+  assert.deepEqual(browser.audioPlayback, []);
+  browser.resolveVoice();
+  await settle();
+  assert.deepEqual(browser.audioPlayback, ["blob:voice-response"]);
 });
 
 test("free chat reveals a long reply before its real synthesis request finishes", async () => {

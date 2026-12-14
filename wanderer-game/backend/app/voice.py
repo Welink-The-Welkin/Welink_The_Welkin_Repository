@@ -164,6 +164,7 @@ def voice_status() -> dict[str, object]:
         "enabled": ready, "configured": configured, "mode": settings.mode,
         "diagnostics": [item.to_dict() for item in diagnostics],
         "compatibility_voice_available": True,
+        **({"synthesis_timeout_seconds": min(_timeout(), 235.0)} if configured and settings.remote_text_only else {}),
     }
 
 

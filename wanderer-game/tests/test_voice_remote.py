@@ -508,6 +508,7 @@ def test_standalone_remote_voice_sends_only_text_with_service_key(client, upstre
     responses.append(httpx.Response(503, json={"code": "TTS_STARTING"}))
     status = client.get("/api/voice/status").json()["data"]
     assert status["configured"] and not status["enabled"]
+    assert status["synthesis_timeout_seconds"] == 120
     responses.append(httpx.Response(200, json={"status": "ready"}))
     assert client.get("/api/voice/status").json()["data"]["enabled"]
     response = (

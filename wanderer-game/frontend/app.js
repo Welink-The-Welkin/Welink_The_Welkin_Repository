@@ -182,6 +182,7 @@ const appState = {
   voiceDiagnostics: [],
   voiceAvailable: false,
   voiceConfigured: false,
+  remoteVoiceTimeoutMs: 0,
   voiceStatusChecked: false,
   voiceStatusWaiters: [],
   activeVoiceText: null,
@@ -842,7 +843,8 @@ function waitForVoiceAvailability(timeoutMs = VOICE_STATUS_TIMEOUT_MS) {
 
 function voiceSynthesisTimeout(text) {
   const extraTime = Math.max(0, String(text || "").length - 80) * 500;
-  return Math.min(VOICE_SYNTHESIS_TIMEOUT_MAX_MS, VOICE_STATUS_TIMEOUT_MS + extraTime);
+  const remoteTimeout = appState.voiceMode === "trained" ? appState.remoteVoiceTimeoutMs : 0;
+  return Math.min(VOICE_SYNTHESIS_TIMEOUT_MAX_MS, Math.max(VOICE_STATUS_TIMEOUT_MS + extraTime, remoteTimeout));
 }
 
 function waitForVoicePlayable(audio, signal, timeoutMs = 0) {
@@ -1344,6 +1346,10 @@ async function loadVoiceStatus() {
     const wasTrained = appState.voiceMode === "trained";
     appState.voiceConfigured = Boolean(result.configured || result.enabled);
     appState.voiceAvailable = Boolean(result.enabled);
+    const seconds = result.synthesis_timeout_seconds;
+    appState.remoteVoiceTimeoutMs = result.mode === "remote" && Number.isFinite(seconds) && seconds > 0
+      ? Math.min(VOICE_SYNTHESIS_TIMEOUT_MAX_MS, seconds * 1000 + 5000)
+      : 0;
     appState.compatibilityVoiceAvailable = result.compatibility_voice_available === true;
     appState.voiceDiagnostics = Array.isArray(result.diagnostics) ? result.diagnostics.map((item) => item?.code) : [];
     appState.voiceStatusChecked = true;
@@ -1366,6 +1372,7 @@ async function loadVoiceStatus() {
   } catch {
     markVoiceUnavailable();
     appState.voiceConfigured = false;
+    appState.remoteVoiceTimeoutMs = 0;
     appState.compatibilityVoiceAvailable = false;
     appState.voiceStatusChecked = true;
     resolveVoiceStatusWaiters(false);
