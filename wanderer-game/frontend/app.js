@@ -6,6 +6,7 @@ const PAUSED_CHAT_COPY = "「浮浪倾客」的话戛然而止，略表腻烦的
 const STORY_REPLY_PLACEHOLDER_MS = 1000;
 const VOICE_STATUS_TIMEOUT_MS = 15000;
 const VOICE_SYNTHESIS_TIMEOUT_MAX_MS = 240000;
+const HOSTED_VOICE_MAX_TEXT = 500;
 const VOICE_UNLOCK_WAV = "data:audio/wav;base64,UklGRiYAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQIAAAAAAA==";
 let modelSettingsChannel = null;
 try {
@@ -1207,7 +1208,7 @@ async function playPreparedVoiceAndWait(prepared, signal, sequence, releaseText)
   }
 }
 
-function createStreamingVoiceQueue(signal, releaseText) {
+function createStreamingVoiceQueue(signal, releaseText, lookahead = 2) {
   const sequence = appState.voiceSequence;
   const availability = waitForVoiceAvailability(VOICE_STATUS_TIMEOUT_MS);
   const items = [];
@@ -1223,7 +1224,7 @@ function createStreamingVoiceQueue(signal, releaseText) {
   };
   const isCancelled = () => cancelled || signal?.aborted || sequence !== appState.voiceSequence;
   const ensureLookahead = () => {
-    for (const item of items.slice(0, 2)) {
+    for (const item of items.slice(0, lookahead)) {
       if (!item.prepared) item.prepared = prepareStreamingVoice(item.text, signal, sequence, availability);
     }
   };
@@ -1874,7 +1875,11 @@ async function consumeChatEvents(events, { message, signal, requestToken, sessio
     bufferedReply: appState.pendingChat?.reply || "",
   };
   const releaseText = (text) => releaseStreamingChatText(text, requestToken, sessionId);
-  let voiceQueue = createStreamingVoiceQueue(signal, releaseText);
+  const hostedVoice = appState.voiceMode === "trained" && appState.remoteVoiceTimeoutMs > 0;
+  const makeVoiceQueue = () => hostedVoice
+    ? createStreamingVoiceQueue(signal, () => {}, 1)
+    : createStreamingVoiceQueue(signal, releaseText);
+  let voiceQueue = makeVoiceQueue();
   try {
     for await (const event of events) {
       if (signal.aborted || requestToken !== appState.chatRequestToken || sessionId !== appState.chatSessionId) {
@@ -1883,10 +1888,11 @@ async function consumeChatEvents(events, { message, signal, requestToken, sessio
       if (event?.type === "text" && typeof event.delta === "string" && event.delta) {
         const bufferedReply = `${appState.pendingChat?.bufferedReply || ""}${event.delta}`;
         appState.pendingChat.bufferedReply = bufferedReply;
-        voiceQueue.enqueue(event.delta, bufferedReply);
+        if (hostedVoice) releaseText(bufferedReply);
+        else voiceQueue.enqueue(event.delta, bufferedReply);
       } else if (event?.type === "reset") {
         voiceQueue.cancel();
-        voiceQueue = createStreamingVoiceQueue(signal, releaseText);
+        voiceQueue = makeVoiceQueue();
         appState.pendingChat.bufferedReply = "";
         releaseText("");
       } else if (event?.type === "error") {
@@ -1897,6 +1903,11 @@ async function consumeChatEvents(events, { message, signal, requestToken, sessio
       }
     }
     if (!completed) throw new Error("流式回复意外中断，请重试。");
+    if (hostedVoice) {
+      const reply = completed.response?.reply || appState.pendingChat.bufferedReply;
+      const segments = reply.match(new RegExp(`.{1,${HOSTED_VOICE_MAX_TEXT}}`, "gsu")) || [];
+      for (const segment of segments) voiceQueue.enqueue(segment, reply);
+    }
     voiceQueue.close();
     await voiceQueue.done;
     if (signal.aborted || requestToken !== appState.chatRequestToken || sessionId !== appState.chatSessionId) {

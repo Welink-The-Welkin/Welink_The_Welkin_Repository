@@ -1242,6 +1242,64 @@ test("free chat keeps speaking when later streamed chunks arrive after the voice
   assert.match(browser.root.innerHTML, new RegExp(chunks.join("")));
 });
 
+test("hosted voice reveals streamed text before synthesizing the completed reply in one request", async () => {
+  const chunks = ["First sentence. ", "Second sentence."];
+  const browser = makeBrowser({
+    hash: "#/chat",
+    storage: { "wanderer-player-name": "Player" },
+    voiceEnabled: true,
+    remoteVoiceTimeout: 120,
+    streamChat: true,
+    deferStreamReads: true,
+    deferAudioEnd: true,
+    chatStreamChunks: chunks,
+  });
+  await browser.click("start-chat");
+  browser.submitChatPending("Hello");
+  await settle();
+  browser.releaseNextStreamEvent();
+  await settle();
+  assert.match(browser.root.innerHTML, /First sentence/);
+  assert.equal(browser.audioPlayback.length, 0);
+  browser.releaseNextStreamEvent();
+  await settle();
+  assert.equal(browser.audioPlayback.length, 0);
+  browser.releaseNextStreamEvent();
+  await settle();
+
+  const requests = browser.calls.filter((call) => call.url === "/api/voice/stream");
+  assert.equal(requests.length, 1);
+  assert.equal(new URL(requests[0].requestUrl, "https://example.test").searchParams.get("text"), chunks.join(""));
+  browser.resolveAudioEnd();
+  await settle();
+  assert.match(browser.root.innerHTML, /First sentence. Second sentence/);
+});
+
+test("hosted voice waits for playback before sending the remaining long reply", async () => {
+  const reply = "A".repeat(500) + "B".repeat(50);
+  const browser = makeBrowser({
+    hash: "#/chat",
+    storage: { "wanderer-player-name": "Player" },
+    voiceEnabled: true,
+    remoteVoiceTimeout: 120,
+    streamChat: true,
+    deferAudioEnd: true,
+    chatStreamChunks: [reply],
+  });
+  const voiceRequests = () => browser.calls.filter((call) => call.url === "/api/voice/stream");
+  await browser.click("start-chat");
+  browser.submitChatPending("Hello");
+  await settle();
+  assert.equal(voiceRequests().length, 1);
+  assert.equal(new URL(voiceRequests()[0].requestUrl, "https://example.test").searchParams.get("text"), reply.slice(0, 500));
+  browser.resolveAudioEnd();
+  await settle();
+  assert.equal(voiceRequests().length, 2);
+  assert.equal(new URL(voiceRequests()[1].requestUrl, "https://example.test").searchParams.get("text"), reply.slice(500));
+  browser.resolveAudioEnd();
+  await settle();
+});
+
 test("free chat preloads the next streamed voice while the current chunk is still playing", async () => {
   const browser = makeBrowser({
     hash: "#/chat",
