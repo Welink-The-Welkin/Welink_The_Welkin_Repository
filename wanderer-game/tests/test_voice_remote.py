@@ -519,5 +519,6 @@ def test_standalone_remote_voice_sends_only_text_with_service_key(client, upstre
     assert [request.url.path for request in requests] == ["/readyz", "/readyz", "/tts"]
     for request in requests:
         assert request.headers["x-voice-service-key"] == "server-only-test-token"
+        assert request.headers["user-agent"] == "Wanderer-Game/0.2"
         assert "authorization" not in request.headers
     assert json.loads(requests[-1].content) == {"text": "远程语音。"}

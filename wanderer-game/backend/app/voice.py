@@ -105,7 +105,9 @@ def _upstream_headers() -> dict[str, str]:
     if not token:
         raise VoiceUnavailableError("remote TTS service credentials are not configured")
     if settings.remote_text_only:
-        return {"X-Voice-Service-Key": token}
+        # Identify the game backend so the Studio gateway does not route
+        # these app-authenticated requests like ModelScope SDK requests.
+        return {"X-Voice-Service-Key": token, "User-Agent": "Wanderer-Game/0.2"}
     return {"Authorization": f"Bearer {token}"}
 
 
