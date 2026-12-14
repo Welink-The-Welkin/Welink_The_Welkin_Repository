@@ -181,7 +181,7 @@ function makeBrowser({ hash = "#home", storage = {}, sharedValues = null, channe
   };
   const fetch = async (url, options = {}) => {
     calls.push({ url, options });
-    if (url === "/api/voice/stream" && options.method === "POST") events.push({ type: "voice-request" });
+    if (url === "/api/voice/synthesize" && options.method === "POST") events.push({ type: "voice-request" });
     if (url === "/api/voice/status") {
       if (voiceStatusError) throw new Error("private-status-error");
       voiceStatusChecks += 1;
@@ -218,7 +218,7 @@ function makeBrowser({ hash = "#home", storage = {}, sharedValues = null, channe
       if (modelTestError) return { ok: false, json: async () => ({ error: { code: modelTestError.code, message: modelTestError.message || "连接失败。", details: modelTestError.details || {} }, request_id: modelTestError.request_id || "request-model-test" }) };
       return { ok: true, json: async () => ({ data: { ok: true, model: JSON.parse(options.body).model, endpoint: "https://api.deepseek.com/v1/chat/completions" } }) };
     }
-    if (url === "/api/voice/stream" && options.method === "POST") {
+    if (url === "/api/voice/synthesize" && options.method === "POST") {
       if (voiceError) throw new Error("Voice service unavailable");
       voiceSynthesisCalls += 1;
       if (deferVoice && voiceSynthesisCalls > deferVoiceAfter) {
@@ -450,7 +450,7 @@ function makeBrowser({ hash = "#home", storage = {}, sharedValues = null, channe
     removeEventListener(type, listener) { this.listeners.get(type)?.delete(listener); }
     dispatch(type) { [...(this.listeners.get(type) || [])].forEach((listener) => listener()); }
     load() {
-      if (!this.src.startsWith("/api/voice/stream")) return;
+      if (!this.src.startsWith("/api/voice/stream") && !this.src.startsWith("blob:")) return;
       events.push({ type: "voice-prepare" });
       if (deferAudioReady) {
         this.readyPromise = new Promise((resolve) => {
@@ -1267,9 +1267,11 @@ test("hosted voice reveals streamed text before synthesizing the completed reply
   browser.releaseNextStreamEvent();
   await settle();
 
-  const requests = browser.calls.filter((call) => call.url === "/api/voice/stream");
+  const requests = browser.calls.filter((call) => call.url === "/api/voice/synthesize");
   assert.equal(requests.length, 1);
-  assert.equal(new URL(requests[0].requestUrl, "https://example.test").searchParams.get("text"), chunks.join(""));
+  assert.equal(requests[0].options.method, "POST");
+  assert.deepEqual(JSON.parse(requests[0].options.body), { text: chunks.join("") });
+  assert.ok(!browser.calls.some((call) => call.url === "/api/voice/stream"));
   browser.resolveAudioEnd();
   await settle();
   assert.match(browser.root.innerHTML, /First sentence. Second sentence/);
@@ -1286,16 +1288,16 @@ test("hosted voice waits for playback before sending the remaining long reply", 
     deferAudioEnd: true,
     chatStreamChunks: [reply],
   });
-  const voiceRequests = () => browser.calls.filter((call) => call.url === "/api/voice/stream");
+  const voiceRequests = () => browser.calls.filter((call) => call.url === "/api/voice/synthesize");
   await browser.click("start-chat");
   browser.submitChatPending("Hello");
   await settle();
   assert.equal(voiceRequests().length, 1);
-  assert.equal(new URL(voiceRequests()[0].requestUrl, "https://example.test").searchParams.get("text"), reply.slice(0, 500));
+  assert.equal(JSON.parse(voiceRequests()[0].options.body).text, reply.slice(0, 500));
   browser.resolveAudioEnd();
   await settle();
   assert.equal(voiceRequests().length, 2);
-  assert.equal(new URL(voiceRequests()[1].requestUrl, "https://example.test").searchParams.get("text"), reply.slice(500));
+  assert.equal(JSON.parse(voiceRequests()[1].options.body).text, reply.slice(500));
   browser.resolveAudioEnd();
   await settle();
 });

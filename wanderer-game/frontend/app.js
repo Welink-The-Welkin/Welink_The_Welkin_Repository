@@ -193,7 +193,6 @@ const appState = {
   voiceSpeech: null,
   voicePlayer: null,
   voiceUnlocked: false,
-  voiceObjectUrl: null,
   preparedVoiceAudios: new Set(),
   voiceStopWaiters: new Set(),
 };
@@ -714,16 +713,8 @@ function stopVoice(shouldRender = true) {
   const audios = new Set(appState.preparedVoiceAudios);
   if (appState.voiceAudio) audios.add(appState.voiceAudio);
   if (appState.voicePlayer?.muted || appState.voicePlayer?.loop) audios.add(appState.voicePlayer);
-  for (const audio of audios) {
-    audio.pause();
-    audio.currentTime = 0;
-    audio.src = "";
-    audio.load?.();
-  }
-  appState.preparedVoiceAudios.clear();
-  if (appState.voiceObjectUrl && typeof URL?.revokeObjectURL === "function") URL.revokeObjectURL(appState.voiceObjectUrl);
+  for (const audio of audios) disposePreparedVoice(audio);
   appState.voiceAudio = null;
-  appState.voiceObjectUrl = null;
   appState.activeVoiceText = null;
   resolveVoiceStatusWaiters(false);
   if (shouldRender) renderVoiceState();
@@ -879,6 +870,22 @@ function voiceStreamUrl(text) {
   return `/api/voice/stream?text=${encodeURIComponent(text)}&v=2`;
 }
 
+function hostedVoiceSegments(text) {
+  return text.match(new RegExp(`.{1,${HOSTED_VOICE_MAX_TEXT}}`, "gsu")) || [];
+}
+
+async function hostedVoiceSource(text, signal) {
+  const response = await fetch("/api/voice/synthesize", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text }),
+    signal,
+    cache: "no-store",
+  });
+  if (!response.ok) throw new Error("voice synthesis failed");
+  return URL.createObjectURL(await response.blob());
+}
+
 async function playVoice(text, { automatic = false, waitUntilPlayable = false, beforePlay = null, shouldRender = true, signal = null } = {}) {
   if (!text || (typeof Audio !== "function" && !browserSpeechAvailable())) return false;
   if (appState.voiceMode === "compatibility") return playBrowserVoice(text, { beforePlay, shouldRender, signal });
@@ -893,9 +900,23 @@ async function playVoice(text, { automatic = false, waitUntilPlayable = false, b
   const sequence = ++appState.voiceSequence;
   const ready = automatic ? await waitForVoiceAvailability(VOICE_STATUS_TIMEOUT_MS) : appState.voiceAvailable;
   if (sequence !== appState.voiceSequence) return false;
-  if (!ready || appState.voiceMode !== "trained") return false;
+  if (!ready || appState.voiceMode !== "trained" || signal?.aborted) return false;
+  if (appState.remoteVoiceTimeoutMs > 0) {
+    const segments = hostedVoiceSegments(text);
+    if (segments.length > 1) {
+      const queue = createStreamingVoiceQueue(signal, () => {}, 1);
+      for (const segment of segments) queue.enqueue(segment, text);
+      queue.close();
+      await queue.done;
+      return sequence === appState.voiceSequence && !signal?.aborted && appState.voiceAvailable;
+    }
+  }
   let audio = null;
   let timeoutId;
+  const controller = new AbortController();
+  const abortSource = () => controller.abort();
+  signal?.addEventListener?.("abort", abortSource, { once: true });
+  appState.voiceAbortController = controller;
   const timeout = new Promise((resolve) => {
     timeoutId = window.setTimeout(() => {
       markVoiceUnavailable();
@@ -907,9 +928,15 @@ async function playVoice(text, { automatic = false, waitUntilPlayable = false, b
   try {
     const playback = (async () => {
       if (sequence !== appState.voiceSequence) return false;
+      const hosted = appState.remoteVoiceTimeoutMs > 0;
+      const source = hosted ? await hostedVoiceSource(text, controller.signal) : voiceStreamUrl(text);
+      if (sequence !== appState.voiceSequence || controller.signal.aborted || signal?.aborted) {
+        if (hosted) URL.revokeObjectURL(source);
+        return false;
+      }
       audio = voicePlayer() || new Audio();
       audio.pause();
-      audio.src = voiceStreamUrl(text);
+      audio.src = source;
       audio.muted = false;
       audio.volume = 1;
       audio.loop = false;
@@ -944,6 +971,8 @@ async function playVoice(text, { automatic = false, waitUntilPlayable = false, b
     return false;
   } finally {
     window.clearTimeout?.(timeoutId);
+    signal?.removeEventListener?.("abort", abortSource);
+    if (appState.voiceAbortController === controller) appState.voiceAbortController = null;
   }
 }
 
@@ -956,8 +985,10 @@ function disposePreparedVoice(audio) {
   }
   audio.pause();
   audio.currentTime = 0;
+  const source = audio.src;
   audio.src = "";
   audio.load?.();
+  if (source?.startsWith("blob:")) URL.revokeObjectURL(source);
 }
 
 async function prepareStreamingVoice(text, signal, sequence, availability) {
@@ -972,13 +1003,30 @@ async function prepareStreamingVoice(text, signal, sequence, availability) {
   if (!available || appState.voiceMode !== "trained") return null;
   if (signal?.aborted || sequence !== appState.voiceSequence || typeof Audio !== "function") return null;
 
+  const hosted = appState.remoteVoiceTimeoutMs > 0;
+  let source = voiceStreamUrl(text);
+  if (hosted) {
+    try {
+      source = await hostedVoiceSource(text, signal);
+    } catch {
+      if (!signal?.aborted && sequence === appState.voiceSequence) {
+        markVoiceUnavailable();
+        window.setTimeout(loadVoiceStatus, 2000);
+      }
+      return null;
+    }
+    if (signal?.aborted || sequence !== appState.voiceSequence) {
+      URL.revokeObjectURL(source);
+      return null;
+    }
+  }
   let audio = voicePlayer();
   if (!audio || appState.preparedVoiceAudios.has(audio) || (appState.voiceAudio === audio && !audio.ended)) {
     audio = new Audio();
   }
   audio.pause();
   audio.preload = "auto";
-  audio.src = voiceStreamUrl(text);
+  audio.src = source;
   audio.muted = false;
   audio.volume = 1;
   audio.loop = false;
@@ -1905,8 +1953,7 @@ async function consumeChatEvents(events, { message, signal, requestToken, sessio
     if (!completed) throw new Error("流式回复意外中断，请重试。");
     if (hostedVoice) {
       const reply = completed.response?.reply || appState.pendingChat.bufferedReply;
-      const segments = reply.match(new RegExp(`.{1,${HOSTED_VOICE_MAX_TEXT}}`, "gsu")) || [];
-      for (const segment of segments) voiceQueue.enqueue(segment, reply);
+      for (const segment of hostedVoiceSegments(reply)) voiceQueue.enqueue(segment, reply);
     }
     voiceQueue.close();
     await voiceQueue.done;
